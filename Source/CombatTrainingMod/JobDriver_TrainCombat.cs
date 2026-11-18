@@ -14,14 +14,24 @@ public class JobDriver_TrainCombat : JobDriver
     private ThingWithComps startingEquippedWeapon;
     private ThingWithComps trainingWeapon;
 
+    // True once the weapon swap has been planned. Saved so that when a game is loaded mid-training,
+    // MakeNewToils (which runs again on load) reuses the saved weapons instead of re-deciding, and
+    // yields the same toil list so the saved toil index still lines up.
+    private bool weaponSwapInitialized;
+    private bool equipTrainingWeaponToilsAdded;
+
     private Thing Dummy => job.GetTarget(TargetIndex.A).Thing;
 
     public override void ExposeData()
     {
         base.ExposeData();
         Scribe_Values.Look(ref jobStartTick, "jobStartTick");
-        Scribe_Deep.Look(ref startingEquippedWeapon, "startingEquippedWeapon");
-        Scribe_Deep.Look(ref trainingWeapon, "trainingWeapon");
+        // These weapons are world things owned by the pawn's equipment/inventory or the map,
+        // so save them as references; deep-saving would create duplicates on load.
+        Scribe_References.Look(ref startingEquippedWeapon, "startingEquippedWeapon");
+        Scribe_References.Look(ref trainingWeapon, "trainingWeapon");
+        Scribe_Values.Look(ref weaponSwapInitialized, "weaponSwapInitialized");
+        Scribe_Values.Look(ref equipTrainingWeaponToilsAdded, "equipTrainingWeaponToilsAdded");
     }
 
     public override string GetReport()
@@ -102,7 +112,9 @@ public class JobDriver_TrainCombat : JobDriver
         //fail if you can't do violence
         AddFailCondition(() => pawn.WorkTagIsDisabled(WorkTags.Violent));
 
-        jobStartTick = Find.TickManager.TicksGame;
+        // Runs however the job ends (completed, interrupted, drafted, downed, failed), so the
+        // pawn never keeps the training weapon. Idempotent: a no-op after the normal end-of-training toils.
+        AddFinishAction(_ => restoreEquipmentOnJobEnd());
 
         // Make sure our dummy isn't already in use
         this.FailOnSomeonePhysicallyInteracting(TargetIndex.A);
@@ -111,33 +123,44 @@ public class JobDriver_TrainCombat : JobDriver
         this.FailOnDespawnedNullOrForbidden(TargetIndex.A);
 
         /**** START SWITCH TO TRAINING WEAPON ****/
-        //Pick up a training weapon if one is nearby. Remember previous weapon     
-        startingEquippedWeapon = pawn.equipment.Primary;
-        trainingWeapon = null;
-
-        if (startingEquippedWeapon == null ||
-            !startingEquippedWeapon.def.IsWithinCategory(CombatTrainingDefOf.TrainingWeapons))
+        //Pick up a training weapon if one is nearby. Remember previous weapon
+        if (!weaponSwapInitialized)
         {
-            trainingWeapon = getNearestTrainingWeapon(startingEquippedWeapon);
-            if (trainingWeapon != null && !trainingWeapon.IsForbidden(pawn))
+            weaponSwapInitialized = true;
+            jobStartTick = Find.TickManager.TicksGame;
+            startingEquippedWeapon = pawn.equipment.Primary;
+            trainingWeapon = null;
+            equipTrainingWeaponToilsAdded = false;
+
+            if (startingEquippedWeapon == null ||
+                !startingEquippedWeapon.def.IsWithinCategory(CombatTrainingDefOf.TrainingWeapons))
             {
+                var candidate = getNearestTrainingWeapon(startingEquippedWeapon);
                 //reserve training weapon, goto, and equip
-                if (Map.reservationManager.CanReserve(pawn, trainingWeapon))
+                if (candidate != null && !candidate.IsForbidden(pawn) &&
+                    Map.reservationManager.CanReserve(pawn, candidate))
                 {
+                    trainingWeapon = candidate;
+                    equipTrainingWeaponToilsAdded = true;
                     pawn.Reserve(trainingWeapon, job);
                     job.SetTarget(TargetIndex.B, trainingWeapon);
-                    yield return Toils_Goto.GotoThing(TargetIndex.B, PathEndMode.ClosestTouch)
-                        .FailOnDespawnedNullOrForbidden(TargetIndex.B);
-                    yield return createEquipToil(TargetIndex.B);
-                }
 
-                //reserve previous weapon and set as target c
-                if (Map.reservationManager.CanReserve(pawn, startingEquippedWeapon))
-                {
-                    pawn.Reserve(startingEquippedWeapon, job);
-                    job.SetTarget(TargetIndex.C, startingEquippedWeapon);
+                    //reserve previous weapon and set as target c (unarmed pawns have none)
+                    if (startingEquippedWeapon != null &&
+                        Map.reservationManager.CanReserve(pawn, startingEquippedWeapon))
+                    {
+                        pawn.Reserve(startingEquippedWeapon, job);
+                        job.SetTarget(TargetIndex.C, startingEquippedWeapon);
+                    }
                 }
             }
+        }
+
+        if (equipTrainingWeaponToilsAdded)
+        {
+            yield return Toils_Goto.GotoThing(TargetIndex.B, PathEndMode.ClosestTouch)
+                .FailOnDespawnedNullOrForbidden(TargetIndex.B);
+            yield return createEquipToil(TargetIndex.B);
         }
 
         var endOfTraining = Toils_General.Label();
@@ -149,15 +172,8 @@ public class JobDriver_TrainCombat : JobDriver
         castVerb.AddFinishAction(learnAttackSkill);
         var trainingRoomImpressivenessMoodBoost =
             Toils_General.Do(tryGainCombatTrainingRoomThought);
-        var dropTrainingWeapon = Toils_General.Do(delegate
-        {
-            pawn.equipment.TryDropEquipment(pawn.equipment.Primary, out _, pawn.Position, false);
-        });
-        var reequipSwappedStartingWeapon = Toils_General.Do(delegate
-        {
-            pawn.inventory.innerContainer.Remove(startingEquippedWeapon);
-            pawn.equipment.AddEquipment(startingEquippedWeapon);
-        });
+        var dropTrainingWeapon = Toils_General.Do(() => tryQueueHaulToStorage(tryDropTrainingWeapon()));
+        var reequipSwappedStartingWeapon = Toils_General.Do(() => tryReequipStartingWeaponFromInventory());
         var jobEndedLabel = Toils_General.Label();
 
 
@@ -177,7 +193,7 @@ public class JobDriver_TrainCombat : JobDriver
         }
 
         yield return Toils_Jump.JumpIf(reequipSwappedStartingWeapon,
-            () => pawn.inventory.Contains(startingEquippedWeapon));
+            () => startingEquippedWeapon == null || pawn.inventory.Contains(startingEquippedWeapon));
         yield return Toils_Goto.GotoThing(TargetIndex.C, PathEndMode.ClosestTouch)
             .FailOnDespawnedNullOrForbidden(TargetIndex.C);
         yield return createEquipToil(TargetIndex.C);
@@ -186,6 +202,101 @@ public class JobDriver_TrainCombat : JobDriver
         yield return reequipSwappedStartingWeapon;
 
         yield return jobEndedLabel;
+    }
+
+    /*
+     * Finish action: puts the pawn's equipment back the way it was, however the job ended.
+     * Must be idempotent. Must not start or queue jobs (the job tracker is mid-transition here).
+     */
+    private void restoreEquipmentOnJobEnd()
+    {
+        if (pawn == null || pawn.Destroyed || pawn.equipment == null)
+        {
+            return;
+        }
+
+        devLog($"[Combat Training] finish action for {pawn}: primary={pawn.equipment.Primary.ToStringSafe()}, " +
+                    $"trainingWeapon={trainingWeapon.ToStringSafe()}, startingWeapon={startingEquippedWeapon.ToStringSafe()}");
+
+        try
+        {
+            tryDropTrainingWeapon();
+            tryReequipStartingWeaponFromInventory();
+        }
+        catch (System.Exception e)
+        {
+            Log.Error($"[Combat Training] failed to restore equipment for {pawn}: {e}");
+        }
+    }
+
+    /*
+     * Drops the equipped weapon only if it is the training weapon this job picked up,
+     * never the pawn's own weapon.
+     */
+    private ThingWithComps tryDropTrainingWeapon()
+    {
+        var equipment = pawn.equipment;
+        var primary = equipment?.Primary;
+        if (equipment == null || trainingWeapon == null || primary == null || primary != trainingWeapon ||
+            !pawn.Spawned)
+        {
+            return null;
+        }
+
+        devLog($"[Combat Training] dropping training weapon {primary} for {pawn}");
+        return equipment.TryDropEquipment(primary, out var dropped, pawn.Position, false) ? dropped : null;
+    }
+
+    /*
+     * Queues a haul job so the pawn carries the dropped training weapon to the best storage
+     * (shelf or stockpile) that accepts it. Only call from a toil, never from a finish action:
+     * the queued job starts once this job ends normally. If no storage accepts it, the weapon
+     * just stays on the floor.
+     */
+    private void tryQueueHaulToStorage(Thing dropped)
+    {
+        // Guests (Hospitality) haul too: vanilla only offers them storage they may use (e.g. stockpiles, not
+        // shelves), which still gets the weapon off the floor; colonists move it to better storage later.
+        if (dropped == null || !dropped.Spawned || pawn.Downed || pawn.Drafted ||
+            pawn.WorkTagIsDisabled(WorkTags.Hauling))
+        {
+            return;
+        }
+
+        if (!HaulAIUtility.PawnCanAutomaticallyHaulFast(pawn, dropped, false))
+        {
+            return;
+        }
+
+        var haulJob = HaulAIUtility.HaulToStorageJob(pawn, dropped, false);
+        if (haulJob == null)
+        {
+            return;
+        }
+
+        devLog($"[Combat Training] queueing haul of {dropped} to storage for {pawn}");
+        pawn.jobs.jobQueue.EnqueueFirst(haulJob, JobTag.Misc);
+    }
+
+    private void tryReequipStartingWeaponFromInventory()
+    {
+        if (startingEquippedWeapon == null || pawn.equipment == null || pawn.equipment.Primary != null ||
+            pawn.inventory?.innerContainer == null || !pawn.inventory.innerContainer.Contains(startingEquippedWeapon))
+        {
+            return;
+        }
+
+        devLog($"[Combat Training] re-equipping {startingEquippedWeapon} for {pawn}");
+        pawn.inventory.innerContainer.Remove(startingEquippedWeapon);
+        pawn.equipment.AddEquipment(startingEquippedWeapon);
+    }
+
+    private static void devLog(string message)
+    {
+        if (Prefs.DevMode)
+        {
+            Log.Message(message);
+        }
     }
 
     /*
@@ -381,10 +492,17 @@ public class JobDriver_TrainCombat : JobDriver
                 }
 
                 pawn.equipment.AddEquipment(weapon);
+
+                // SplitOff can hand back a different instance than the job target; track what's actually held.
+                if (index == TargetIndex.B)
+                {
+                    trainingWeapon = weapon;
+                }
             },
             defaultCompleteMode = ToilCompleteMode.Instant
         };
         toil.FailOnDespawnedNullOrForbidden(index);
         return toil;
     }
+
 }
